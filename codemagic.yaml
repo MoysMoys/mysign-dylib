@@ -1,0 +1,53 @@
+workflows:
+  build-expiry-dylib:
+    name: Build iOS expiry dylib
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: '*'
+          include: true
+    scripts:
+      - name: Show Apple toolchain
+        script: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          swift --version
+
+      - name: Build expiry.dylib
+        script: |
+          set -euo pipefail
+          if [ -f dylib/build-ios.sh ] && [ -f dylib/Expiry.swift ] && [ -f dylib/Bootstrap.m ]; then
+            DIR=dylib
+          elif [ -f build-ios.sh ] && [ -f Expiry.swift ] && [ -f Bootstrap.m ]; then
+            DIR=.
+          else
+            echo "找不到 dylib 源文件（需要 build-ios.sh / Expiry.swift / Bootstrap.m）" >&2
+            ls -la >&2
+            exit 1
+          fi
+          echo "dylib dir: $DIR"
+          chmod +x "$DIR/build-ios.sh"
+          "$DIR/build-ios.sh"
+          mkdir -p artifacts
+          cp "$DIR/expiry_ios_arm64.dylib" artifacts/expiry_ios_arm64.dylib
+          ls -l artifacts/expiry_ios_arm64.dylib
+
+      - name: Verify Mach-O artifact
+        script: |
+          set -euo pipefail
+          OUT=artifacts/expiry_ios_arm64.dylib
+          file "$OUT"
+          lipo -info "$OUT"
+          otool -L "$OUT"
+          otool -D "$OUT"
+          nm -gU "$OUT" | grep -q '_mysign_expiry_entry'
+          file "$OUT" | grep -q 'Mach-O 64-bit'
+          file "$OUT" | grep -q 'arm64'
+
+    artifacts:
+      - artifacts/expiry_ios_arm64.dylib
