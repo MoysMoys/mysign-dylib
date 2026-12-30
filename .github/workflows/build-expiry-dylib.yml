@@ -2,28 +2,22 @@ name: Build iOS expiry dylib
 
 on:
   workflow_dispatch:
-    inputs:
-      commit_artifact:
-        description: "把编译出的 dylib 提交回仓库的 internal/expirybin/（需要 contents: write）"
-        required: false
-        type: boolean
-        default: false
   push:
     paths:
-      - "dylib/**"
       - "Expiry.swift"
       - "Bootstrap.m"
       - "build-ios.sh"
+      - "dylib/**"
       - ".github/workflows/build-expiry-dylib.yml"
   pull_request:
     paths:
-      - "dylib/**"
       - "Expiry.swift"
       - "Bootstrap.m"
       - "build-ios.sh"
+      - "dylib/**"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-expiry-dylib-${{ github.ref }}
@@ -33,36 +27,23 @@ jobs:
   build-dylib:
     name: Build arm64 iOS dylib (macOS)
     runs-on: macos-14
-    outputs:
-      dylib_dir: ${{ steps.layout.outputs.dylib_dir }}
-      srv_dir: ${{ steps.layout.outputs.srv_dir }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Detect repo layout
+      - name: Locate dylib sources
         id: layout
         run: |
           set -euo pipefail
-          if [ -f dylib/build-ios.sh ]; then
-            DYLIB_DIR=dylib
-          elif [ -f build-ios.sh ]; then
-            DYLIB_DIR=.
+          if [ -f build-ios.sh ] && [ -f Expiry.swift ] && [ -f Bootstrap.m ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          elif [ -f dylib/build-ios.sh ] && [ -f dylib/Expiry.swift ] && [ -f dylib/Bootstrap.m ]; then
+            echo "dir=dylib" >> "$GITHUB_OUTPUT"
           else
-            echo "找不到 build-ios.sh（既不在 dylib/ 也不在仓库根目录）。请确认 dylib 文件已上传到仓库。" >&2
+            echo "找不到 dylib 源文件：需要 build-ios.sh / Expiry.swift / Bootstrap.m（在仓库根目录或 dylib/ 下）。" >&2
+            ls -la >&2
             exit 1
           fi
-          if [ -f MYSignServer/go.mod ]; then
-            SRV_DIR=MYSignServer
-          elif [ -f go.mod ]; then
-            SRV_DIR=.
-          else
-            echo "找不到 go.mod（既不在 MYSignServer/ 也不在仓库根目录）。请确认 MYSignServer 源码已上传到仓库。" >&2
-            exit 1
-          fi
-          echo "dylib_dir=$DYLIB_DIR" >> "$GITHUB_OUTPUT"
-          echo "srv_dir=$SRV_DIR" >> "$GITHUB_OUTPUT"
-          echo "dylib source dir: $DYLIB_DIR ; mysign source dir: $SRV_DIR"
 
       - name: Show Apple toolchain
         run: |
@@ -73,25 +54,25 @@ jobs:
 
       - name: Build expiry.dylib
         env:
-          DYLIB_DIR: ${{ steps.layout.outputs.dylib_dir }}
+          DYLIB_DIR: ${{ steps.layout.outputs.dir }}
         run: |
           set -euo pipefail
           chmod +x "$DYLIB_DIR/build-ios.sh"
           "$DYLIB_DIR/build-ios.sh"
-          ls -l "$DYLIB_DIR/expiry_ios_arm64.dylib"
+          OUT="$DYLIB_DIR/expiry_ios_arm64.dylib"
+          test -f "$OUT"
+          ls -l "$OUT"
 
       - name: Verify Mach-O artifact
         env:
-          DYLIB_DIR: ${{ steps.layout.outputs.dylib_dir }}
+          DYLIB_DIR: ${{ steps.layout.outputs.dir }}
         run: |
           set -euo pipefail
           OUT="$DYLIB_DIR/expiry_ios_arm64.dylib"
           file "$OUT"
           lipo -info "$OUT"
           otool -L "$OUT"
-          # 必须导出 C 入口符号，供 Bootstrap.m 的 constructor 调用
           nm -gU "$OUT" | grep -q '_mysign_expiry_entry'
-          # 必须是 arm64 Mach-O 动态库
           file "$OUT" | grep -q 'Mach-O 64-bit'
           file "$OUT" | grep -q 'arm64'
 
@@ -99,70 +80,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: expiry-ios-arm64-dylib
-          path: ${{ steps.layout.outputs.dylib_dir }}/expiry_ios_arm64.dylib
-          if-no-files-found: error
-
-      - name: Commit dylib into embed dir (optional)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.commit_artifact }}
-        env:
-          DYLIB_DIR: ${{ steps.layout.outputs.dylib_dir }}
-          SRV_DIR: ${{ steps.layout.outputs.srv_dir }}
-        run: |
-          set -euo pipefail
-          TARGET="$SRV_DIR/internal/expirybin/expiry_ios_arm64.dylib"
-          cp "$DYLIB_DIR/expiry_ios_arm64.dylib" "$TARGET"
-          if git diff --quiet -- "$TARGET"; then
-            echo "embedded dylib unchanged, skip commit"
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add "$TARGET"
-          git commit -m "chore(expiry): update embedded iOS expiry.dylib"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
-
-  build-linux:
-    name: Build & test Linux mysign
-    needs: build-dylib
-    runs-on: ubuntu-latest
-    env:
-      DYLIB_DIR: ${{ needs.build-dylib.outputs.dylib_dir }}
-      SRV_DIR: ${{ needs.build-dylib.outputs.srv_dir }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download dylib artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: expiry-ios-arm64-dylib
-          path: dylib-artifact
-
-      - name: Embed built dylib
-        run: cp dylib-artifact/expiry_ios_arm64.dylib "$SRV_DIR/internal/expirybin/expiry_ios_arm64.dylib"
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: ${{ needs.build-dylib.outputs.srv_dir }}/go.mod
-          cache-dependency-path: ${{ needs.build-dylib.outputs.srv_dir }}/go.sum
-
-      - name: go build / go test
-        working-directory: ${{ needs.build-dylib.outputs.srv_dir }}
-        run: |
-          go build ./...
-          go test ./... -count=1
-
-      - name: Build Linux binary
-        working-directory: ${{ needs.build-dylib.outputs.srv_dir }}
-        run: |
-          mkdir -p "$GITHUB_WORKSPACE/dist"
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$GITHUB_WORKSPACE/dist/mysign-linux-amd64" ./cmd/mysign
-          ls -l "$GITHUB_WORKSPACE/dist/mysign-linux-amd64"
-
-      - name: Upload Linux binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: mysign-linux-amd64
-          path: dist/mysign-linux-amd64
+          path: ${{ steps.layout.outputs.dir }}/expiry_ios_arm64.dylib
           if-no-files-found: error
