@@ -1,4 +1,4 @@
-name: Build iOS expiry dylib
+name: Build iOS expiry dylib on macos-15
 
 on:
   workflow_dispatch:
