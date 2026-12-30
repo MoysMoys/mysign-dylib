@@ -1,0 +1,84 @@
+name: Build iOS expiry dylib
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "Expiry.swift"
+      - "Bootstrap.m"
+      - "build-ios.sh"
+      - "dylib/**"
+      - ".github/workflows/build-expiry-dylib.yml"
+  pull_request:
+    paths:
+      - "Expiry.swift"
+      - "Bootstrap.m"
+      - "build-ios.sh"
+      - "dylib/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-expiry-dylib-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-dylib:
+    name: Build arm64 iOS dylib (macOS)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Locate dylib sources
+        id: layout
+        run: |
+          set -euo pipefail
+          if [ -f build-ios.sh ] && [ -f Expiry.swift ] && [ -f Bootstrap.m ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          elif [ -f dylib/build-ios.sh ] && [ -f dylib/Expiry.swift ] && [ -f dylib/Bootstrap.m ]; then
+            echo "dir=dylib" >> "$GITHUB_OUTPUT"
+          else
+            echo "找不到 dylib 源文件：需要 build-ios.sh / Expiry.swift / Bootstrap.m（在仓库根目录或 dylib/ 下）。" >&2
+            ls -la >&2
+            exit 1
+          fi
+
+      - name: Show Apple toolchain
+        run: |
+          xcodebuild -version
+          xcode-select -p
+          xcrun --sdk iphoneos --show-sdk-path
+          swift --version
+
+      - name: Build expiry.dylib
+        env:
+          DYLIB_DIR: ${{ steps.layout.outputs.dir }}
+        run: |
+          set -euo pipefail
+          chmod +x "$DYLIB_DIR/build-ios.sh"
+          "$DYLIB_DIR/build-ios.sh"
+          OUT="$DYLIB_DIR/expiry_ios_arm64.dylib"
+          test -f "$OUT"
+          ls -l "$OUT"
+
+      - name: Verify Mach-O artifact
+        env:
+          DYLIB_DIR: ${{ steps.layout.outputs.dir }}
+        run: |
+          set -euo pipefail
+          OUT="$DYLIB_DIR/expiry_ios_arm64.dylib"
+          file "$OUT"
+          lipo -info "$OUT"
+          otool -L "$OUT"
+          nm -gU "$OUT" | grep -q '_mysign_expiry_entry'
+          file "$OUT" | grep -q 'Mach-O 64-bit'
+          file "$OUT" | grep -q 'arm64'
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: expiry-ios-arm64-dylib
+          path: ${{ steps.layout.outputs.dir }}/expiry_ios_arm64.dylib
+          if-no-files-found: error
