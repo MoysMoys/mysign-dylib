@@ -1,11 +1,12 @@
 // MYSign IPA 使用时效校验 dylib（iOS 13+，arm64，CryptoKit）
-// Bootstrap.m 的 constructor 只挂启动完成通知（不在 main() 之前做网络/UIKit 调用），
-// 启动完成后调用 mysign_expiry_entry()（校验在后台队列执行）：
-//   1. 读包内 MYSignExpiry.json 并验签（Ed25519）；
-//   2. 读本地缓存 Library/Application Support/MYSignExpiry/cache.json 并验签；
-//   3. 3 秒超时联网 POST {api_base}/api/v1/expiry/check（X25519 + HKDF-SHA256 + AES-256-GCM）；
-//   4. 在线合法响应优先（并写入缓存）；失败回退缓存/包内到期时间；
-//   5. 到期（或配置无效）弹 UIAlertController，点确定后 exit(0)。
+// 启动完成后调用 mysign_expiry_entry()，在后台队列中运行，之后每 15 分钟检测一次：
+//   1. 能连接服务器时：POST {api_base}/api/v1/expiry/check 取最新到期时间/宽限配置并写入本地缓存；
+//   2. 不能连接时：使用本地缓存（若有），否则使用包内 MYSignExpiry.json；
+//   3. 时间线全部以“到期时间”为锚点：
+//        T < 到期时间                → 不提示；
+//        到期时间 <= T < 宽限期结束  → 提示“还有 n 天宽限期”，每 30 分钟重复一次；
+//        宽限期结束 <= T < +30 分钟  → 提示“程序将于 30 分钟后关闭”；
+//        T >= 宽限期结束 + 30 分钟   → 提示“程序即将关闭”并退出。
 import Foundation
 import UIKit
 import CryptoKit
@@ -13,9 +14,17 @@ import Darwin
 
 private let hkdfInfoData = Data("mysign-expiry-v1".utf8)
 private let aadData = Data("mysign-expiry-v1".utf8)
-private let defaultPopupText = "使用期限已到，请联系管理员重新签名"
 private let expiryConfigName = "MYSignExpiry"
 private let requestTimeout: TimeInterval = 3.0
+private let checkInterval: TimeInterval = 15 * 60
+private let graceRepeatInterval: TimeInterval = 30 * 60
+private let closeDelay: TimeInterval = 30 * 60
+private let defaultGraceDays = 7
+private let defaultGraceText = "应用已到期，请及时续费，目前还有{n}天的宽限期。"
+private let defaultClosingText = "应用已到期，请及时续费，程序将于30分钟后关闭。"
+private let defaultClosedText = "应用已到期，程序即将关闭。"
+private let defaultPopupText = "使用期限已到，请联系管理员重新签名"
+private let invalidConfigText = "签名校验失败，请重新安装或联系管理员"
 
 private struct LocalPayload: Codable {
     let v: Int
@@ -27,8 +36,12 @@ private struct LocalPayload: Codable {
     let x25519_private: String
     let ed25519_public: String
     let expires_at: Int64
-    let popup_text: String
+    let popup_text: String?
     let api_base: String
+    let grace_days: Int?
+    let grace_text: String?
+    let closing_text: String?
+    let closed_text: String?
 }
 
 private struct Envelope: Codable {
@@ -44,7 +57,11 @@ private struct CheckPayload: Codable {
     let expires_at: Int64
     let server_time: Int64
     let expired: Bool
-    let popup_text: String
+    let popup_text: String?
+    let grace_days: Int?
+    let grace_text: String?
+    let closing_text: String?
+    let closed_text: String?
 }
 
 private struct SealedResponse: Codable {
@@ -63,6 +80,16 @@ private struct VerifiedCheck {
     let payload: CheckPayload
     /// 已验签成功的 {payload,sig} 原始 JSON 字节，写入缓存（每次加载重新验签）。
     let envelopeBytes: Data
+}
+
+/// 检测时用到的统一到期配置（来自在线响应、缓存或包内配置）。
+private struct ExpiryRules {
+    let expiresAt: Int64
+    let graceDays: Int
+    let graceText: String
+    let closingText: String
+    let closedText: String
+    let legacyPopupText: String
 }
 
 // MARK: - 文件路径
@@ -84,6 +111,10 @@ private func cacheDirectoryURL() -> URL? {
 
 private func cacheFileURL() -> URL? {
     return cacheDirectoryURL()?.appendingPathComponent("cache.json")
+}
+
+private func offsetFileURL() -> URL? {
+    return cacheDirectoryURL()?.appendingPathComponent("offset.txt")
 }
 
 // MARK: - 验签
@@ -140,8 +171,25 @@ private func saveCache(envelopeBytes: Data) {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
         try envelopeBytes.write(to: file, options: .atomic)
     } catch {
-        // 缓存写入失败不影响本次启动判定
+        // 缓存写入失败不影响本次判定
     }
+}
+
+private func saveOffset(_ offset: TimeInterval) {
+    guard let dir = cacheDirectoryURL(), let file = offsetFileURL() else { return }
+    do {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
+        try String(format: "%.0f", offset).write(to: file, atomically: true, encoding: .utf8)
+    } catch {
+        // 忽略
+    }
+}
+
+private func loadOffset() -> TimeInterval? {
+    guard let file = offsetFileURL(), let txt = try? String(contentsOf: file, encoding: .utf8) else {
+        return nil
+    }
+    return TimeInterval(txt.trimmingCharacters(in: .whitespacesAndNewlines))
 }
 
 // MARK: - 联网校验
@@ -241,7 +289,7 @@ private func onlineCheck(local: LocalState) -> VerifiedCheck? {
     return openSealedResponse(sealed, local: local, nonce: nonce)
 }
 
-// MARK: - 到期拦截
+// MARK: - 弹窗
 
 private func appDisplayName() -> String {
     let info = Bundle.main.infoDictionary
@@ -270,77 +318,193 @@ private func topViewController() -> UIViewController? {
     return top
 }
 
-private func presentBlockingAlert(message: String, attempt: Int) {
+/// 展示提示弹窗。finalClose = true 时点击“确定”退出，并在 15 秒后强制退出。
+private func presentAlert(message: String, finalClose: Bool, attempt: Int) {
     DispatchQueue.main.async {
-        if let vc = topViewController() {
-            let alert = UIAlertController(title: appDisplayName(), message: message, preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "确定", style: .default, handler: { _ in
+        guard let vc = topViewController() else {
+            if attempt < 40 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    presentAlert(message: message, finalClose: finalClose, attempt: attempt + 1)
+                }
+            } else if finalClose {
                 exit(0)
-            }))
-            vc.present(alert, animated: true, completion: nil)
-            // 用户长时间不点确定也保证进程退出，避免停留在被拦截界面。
-            DispatchQueue.main.asyncAfter(deadline: .now() + 120) { exit(0) }
+            }
             return
         }
-        // 主窗口尚未创建：稍后重试（最多约 10 秒）。
-        if attempt < 20 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                presentBlockingAlert(message: message, attempt: attempt + 1)
-            }
+        let show = {
+            let alert = UIAlertController(title: appDisplayName(), message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "确定", style: .default, handler: { _ in
+                if finalClose { exit(0) }
+            }))
+            vc.present(alert, animated: true, completion: nil)
+        }
+        // 关闭当前已存在的提示，避免同一次检测叠加多个弹窗。
+        if let presented = vc.presentedViewController as? UIAlertController {
+            presented.dismiss(animated: false, completion: show)
         } else {
-            exit(0)
+            show()
+        }
+        if finalClose {
+            // 用户长时间不点确定也保证进程退出。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { exit(0) }
         }
     }
 }
 
-private func blockApp(message: String) {
-    // 构造函数在 main() 之前执行：延迟到主 RunLoop 启动后再弹窗。
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-        presentBlockingAlert(message: message, attempt: 0)
+// MARK: - 检测状态
+
+private let expiryQueue = DispatchQueue(label: "com.mysign.expiry.check", qos: .utility)
+private var expiryTimer: DispatchSourceTimer?
+private var timerStarted = false
+private var serverOffset: TimeInterval?
+private var lastStage: String = "before"
+private var lastGraceAlertAt: TimeInterval?
+private var closingShown = false
+private var finalShown = false
+private var invalidReported = false
+
+private func resolveRules(expiresAt: Int64, graceDays: Int?, graceText: String?, closingText: String?, closedText: String?, legacyPopup: String?) -> ExpiryRules {
+    func clean(_ s: String?) -> String {
+        return (s ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let gd: Int
+    if let d = graceDays, d >= 0, d <= 365 {
+        gd = d
+    } else {
+        gd = defaultGraceDays
+    }
+    var closed = clean(closedText)
+    if closed.isEmpty { closed = defaultClosedText }
+    var legacy = clean(legacyPopup)
+    if legacy.isEmpty { legacy = defaultPopupText }
+    return ExpiryRules(
+        expiresAt: expiresAt,
+        graceDays: gd,
+        graceText: clean(graceText).isEmpty ? defaultGraceText : clean(graceText),
+        closingText: clean(closingText).isEmpty ? defaultClosingText : clean(closingText),
+        closedText: closed,
+        legacyPopupText: legacy
+    )
+}
+
+private func evaluateRules(_ rules: ExpiryRules, now: TimeInterval) {
+    let expiresAt = TimeInterval(rules.expiresAt)
+    let graceEnd = expiresAt + TimeInterval(rules.graceDays) * 86400
+    let closeAt = graceEnd + closeDelay
+
+    if now < expiresAt {
+        if lastStage != "before" {
+            lastStage = "before"
+            lastGraceAlertAt = nil
+            closingShown = false
+            finalShown = false
+        }
+        return
+    }
+    if now < graceEnd {
+        if lastStage != "grace" {
+            lastStage = "grace"
+            lastGraceAlertAt = nil
+            closingShown = false
+            finalShown = false
+        }
+        let remainingDays = max(1, Int(ceil((graceEnd - now) / 86400)))
+        let msg = rules.graceText.replacingOccurrences(of: "{n}", with: String(remainingDays))
+        if let last = lastGraceAlertAt {
+            if now - last < graceRepeatInterval { return }
+        }
+        lastGraceAlertAt = now
+        presentAlert(message: msg, finalClose: false, attempt: 0)
+        return
+    }
+    if now < closeAt {
+        if lastStage != "closing" {
+            lastStage = "closing"
+            closingShown = false
+            finalShown = false
+        }
+        if !closingShown {
+            closingShown = true
+            presentAlert(message: rules.closingText, finalClose: false, attempt: 0)
+        }
+        return
+    }
+    // 宽限期结束 + 30 分钟：最终提示并关闭。
+    if !finalShown {
+        finalShown = true
+        lastStage = "closed"
+        presentAlert(message: rules.closedText, finalClose: true, attempt: 0)
+    } else {
+        // 已进入最终关闭阶段但仍未退出（例如弹窗时 App 进入后台）：尽快退出。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { exit(0) }
     }
 }
 
-private func resolveDisplayText(_ popup: String) -> String {
-    let t = popup.trimmingCharacters(in: .whitespacesAndNewlines)
-    return t.isEmpty ? defaultPopupText : t
+private func runCheck() {
+    guard let local = loadLocalState() else {
+        if !invalidReported {
+            invalidReported = true
+            presentAlert(message: invalidConfigText, finalClose: true, attempt: 0)
+        }
+        return
+    }
+    let lp = local.payload
+    let localNow = Date().timeIntervalSince1970
+
+    if let online = onlineCheck(local: local) {
+        saveCache(envelopeBytes: online.envelopeBytes)
+        let p = online.payload
+        let off = TimeInterval(p.server_time) - Date().timeIntervalSince1970
+        serverOffset = off
+        saveOffset(off)
+        let rules = resolveRules(expiresAt: p.expires_at, graceDays: p.grace_days, graceText: p.grace_text,
+                                 closingText: p.closing_text, closedText: p.closed_text, legacyPopup: p.popup_text)
+        evaluateRules(rules, now: TimeInterval(p.server_time))
+        return
+    }
+
+    if let cached = loadCache(local: local) {
+        let p = cached.payload
+        let off: TimeInterval
+        if let so = serverOffset {
+            off = so
+        } else if let persisted = loadOffset() {
+            off = persisted
+            serverOffset = persisted
+        } else if let file = cacheFileURL(), let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+                  let modified = attrs[.modificationDate] as? Date {
+            // 首次启动无法联网：用缓存文件的写入时刻近似上次服务器对时时刻。
+            off = TimeInterval(p.server_time) - modified.timeIntervalSince1970
+        } else {
+            off = 0
+        }
+        let rules = resolveRules(expiresAt: p.expires_at, graceDays: p.grace_days, graceText: p.grace_text,
+                                 closingText: p.closing_text, closedText: p.closed_text, legacyPopup: p.popup_text)
+        evaluateRules(rules, now: localNow + off)
+        return
+    }
+
+    // 既无网络也无缓存：使用包内配置的到期时间与宽限配置。
+    let rules = resolveRules(expiresAt: lp.expires_at, graceDays: lp.grace_days, graceText: lp.grace_text,
+                             closingText: lp.closing_text, closedText: lp.closed_text, legacyPopup: lp.popup_text)
+    evaluateRules(rules, now: localNow)
 }
 
 // MARK: - 入口（由 Bootstrap.m 的启动完成回调调用）
 
-/// 计算是否到期（可能联网，耗时）：不碰 UIApplication，可在后台线程调用。
-private func evaluateExpiry() -> (expired: Bool, message: String) {
-    guard let local = loadLocalState() else {
-        // 包内配置缺失/验签失败：无法确定本地到期时间，按到期处理。
-        return (true, "签名校验失败，请重新安装或联系管理员")
-    }
-    let cache = loadCache(local: local)
-
-    var effectivePopup = local.payload.popup_text
-    var expired: Bool
-
-    if let online = onlineCheck(local: local) {
-        // 服务器答复为准（不受本机时钟影响），并无论是否到期都写缓存。
-        saveCache(envelopeBytes: online.envelopeBytes)
-        effectivePopup = online.payload.popup_text
-        expired = online.payload.expired
-    } else {
-        var effectiveExpiresAt = local.payload.expires_at
-        if let c = cache {
-            effectiveExpiresAt = c.payload.expires_at
-            effectivePopup = c.payload.popup_text
-        }
-        expired = Date().timeIntervalSince1970 >= Double(effectiveExpiresAt)
-    }
-    return (expired, resolveDisplayText(effectivePopup))
-}
-
 @_cdecl("mysign_expiry_entry")
 public func mysign_expiry_entry() {
-    // 联网/解密放后台队列（不阻塞主线程）；到期弹窗由 blockApp 切回主线程。
-    DispatchQueue.global(qos: .userInitiated).async {
-        let result = evaluateExpiry()
-        if result.expired {
-            blockApp(message: result.message)
+    expiryQueue.async {
+        if !timerStarted {
+            timerStarted = true
+            let timer = DispatchSource.makeTimerSource(queue: expiryQueue)
+            timer.schedule(deadline: .now() + checkInterval, repeating: checkInterval, leeway: .seconds(5))
+            timer.setEventHandler {
+                runCheck()
+            }
+            timer.resume()
+            expiryTimer = timer
         }
+        runCheck()
     }
 }
