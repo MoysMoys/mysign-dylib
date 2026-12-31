@@ -1,4 +1,4 @@
-// MYSign IPA 使用时效校验 dylib（最低 iOS 16，arm64，CryptoKit）
+// MYSign IPA 使用时效校验 dylib（iOS 13+，arm64，CryptoKit）
 // Bootstrap.m 的 constructor 只挂启动完成通知（不在 main() 之前做网络/UIKit 调用），
 // 启动完成后调用 mysign_expiry_entry()（校验在后台队列执行）：
 //   1. 读包内 MYSignExpiry.json 并验签（Ed25519）；
