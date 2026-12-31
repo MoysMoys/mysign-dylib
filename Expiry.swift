@@ -1,5 +1,6 @@
-// MYSign IPA 使用时效校验 dylib（iOS 13+，CryptoKit）
-// 由 Bootstrap.m 的 constructor 在 main() 之前调用 mysign_expiry_entry()：
+// MYSign IPA 使用时效校验 dylib（最低 iOS 16，arm64，CryptoKit）
+// Bootstrap.m 的 constructor 只挂启动完成通知（不在 main() 之前做网络/UIKit 调用），
+// 启动完成后调用 mysign_expiry_entry()（校验在后台队列执行）：
 //   1. 读包内 MYSignExpiry.json 并验签（Ed25519）；
 //   2. 读本地缓存 Library/Application Support/MYSignExpiry/cache.json 并验签；
 //   3. 3 秒超时联网 POST {api_base}/api/v1/expiry/check（X25519 + HKDF-SHA256 + AES-256-GCM）；
@@ -197,9 +198,6 @@ private func onlineCheck(local: LocalState) -> VerifiedCheck? {
         "nonce": nonce,
         "bundle_id": lp.bundle_id,
     ]
-    if let vid = UIDevice.current.identifierForVendor?.uuidString {
-        body["device_id"] = vid
-    }
     guard let bodyData = try? JSONSerialization.data(withJSONObject: body, options: []) else { return nil }
 
     var req = URLRequest(url: url)
@@ -307,36 +305,42 @@ private func resolveDisplayText(_ popup: String) -> String {
     return t.isEmpty ? defaultPopupText : t
 }
 
-// MARK: - 入口（由 Bootstrap.m constructor 调用）
+// MARK: - 入口（由 Bootstrap.m 的启动完成回调调用）
 
-@_cdecl("mysign_expiry_entry")
-public func mysign_expiry_entry() {
+/// 计算是否到期（可能联网，耗时）：不碰 UIApplication，可在后台线程调用。
+private func evaluateExpiry() -> (expired: Bool, message: String) {
     guard let local = loadLocalState() else {
         // 包内配置缺失/验签失败：无法确定本地到期时间，按到期处理。
-        blockApp(message: "签名校验失败，请重新安装或联系管理员")
-        return
+        return (true, "签名校验失败，请重新安装或联系管理员")
     }
     let cache = loadCache(local: local)
 
-    var effectiveExpiresAt = local.payload.expires_at
     var effectivePopup = local.payload.popup_text
     var expired: Bool
 
     if let online = onlineCheck(local: local) {
         // 服务器答复为准（不受本机时钟影响），并无论是否到期都写缓存。
         saveCache(envelopeBytes: online.envelopeBytes)
-        effectiveExpiresAt = online.payload.expires_at
         effectivePopup = online.payload.popup_text
         expired = online.payload.expired
     } else {
+        var effectiveExpiresAt = local.payload.expires_at
         if let c = cache {
             effectiveExpiresAt = c.payload.expires_at
             effectivePopup = c.payload.popup_text
         }
         expired = Date().timeIntervalSince1970 >= Double(effectiveExpiresAt)
     }
+    return (expired, resolveDisplayText(effectivePopup))
+}
 
-    if expired {
-        blockApp(message: resolveDisplayText(effectivePopup))
+@_cdecl("mysign_expiry_entry")
+public func mysign_expiry_entry() {
+    // 联网/解密放后台队列（不阻塞主线程）；到期弹窗由 blockApp 切回主线程。
+    DispatchQueue.global(qos: .userInitiated).async {
+        let result = evaluateExpiry()
+        if result.expired {
+            blockApp(message: result.message)
+        }
     }
 }
